@@ -271,6 +271,17 @@ function lengthFromProp(ctx, idx, unit, elementId, setName, propName) {
   return lengthField(hit.value, unit, sourceFor(ctx, hit.owner, `${setName}.${propName}${via}`));
 }
 
+// IFC4 bruker 'Qto_WallBaseQuantities'. IFC2x3 (Revit og Archicad) bruker ofte 'BaseQuantities'.
+const QTO_SETS = ['Qto_WallBaseQuantities', 'BaseQuantities'];
+
+function qtoLength(ctx, idx, unit, elementId, propName) {
+  for (const set of QTO_SETS) {
+    const f = lengthFromProp(ctx, idx, unit, elementId, set, propName);
+    if (f) return f;
+  }
+  return null;
+}
+
 // ---------- geometri (reserve når mengder mangler) ----------
 
 function representations(ctx, product) {
@@ -301,21 +312,22 @@ function axisLength(ctx, wallId, unit) {
 }
 
 /** Høyde fra ekstruderingsdybden i 'Body' (går gjennom avskjæringer). */
+function findSolid(ctx, id, depth = 0) {
+  if (id == null || depth > 10) return null;
+  const t = ctx.typeName(id);
+  if (t === 'IFCEXTRUDEDAREASOLID') return id;
+  if (t === 'IFCBOOLEANCLIPPINGRESULT' || t === 'IFCBOOLEANRESULT') {
+    return findSolid(ctx, ref(ctx.line(id).FirstOperand), depth + 1);
+  }
+  return null;
+}
+
 function extrusionHeight(ctx, wallId, unit) {
   const wall = ctx.line(wallId);
-  const findSolid = (id, depth = 0) => {
-    if (id == null || depth > 10) return null;
-    const t = ctx.typeName(id);
-    if (t === 'IFCEXTRUDEDAREASOLID') return id;
-    if (t === 'IFCBOOLEANCLIPPINGRESULT' || t === 'IFCBOOLEANRESULT') {
-      return findSolid(ref(ctx.line(id).FirstOperand), depth + 1);
-    }
-    return null;
-  };
   for (const rep of representations(ctx, wall)) {
     if (v(rep.RepresentationIdentifier) !== 'Body') continue;
     for (const it of list(rep.Items)) {
-      const solidId = findSolid(ref(it));
+      const solidId = findSolid(ctx, ref(it));
       if (solidId == null) continue;
       const solid = ctx.line(solidId);
       const dir = ctx.line(ref(solid.ExtrudedDirection));
@@ -329,6 +341,141 @@ function extrusionHeight(ctx, wallId, unit) {
     }
   }
   return null;
+}
+
+// ---------- plassering og senterlinje (for gruppering av sjikt) ----------
+// Alle koordinater regnes om til mm i prosjektets koordinatsystem.
+
+const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const scale = (a, k) => [a[0] * k, a[1] * k, a[2] * k];
+const add = (...vs) => vs.reduce((s, a) => [s[0] + a[0], s[1] + a[1], s[2] + a[2]], [0, 0, 0]);
+const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const norm = (a) => {
+  const l = Math.hypot(...a);
+  return l > 0 ? scale(a, 1 / l) : a;
+};
+const IDENTITY = { o: [0, 0, 0], x: [1, 0, 0], y: [0, 1, 0], z: [0, 0, 1] };
+
+const apply = (M, p) => add(M.o, scale(M.x, p[0]), scale(M.y, p[1]), scale(M.z, p[2] ?? 0));
+const compose = (A, B) => ({
+  o: apply(A, B.o),
+  x: add(scale(A.x, B.x[0]), scale(A.y, B.x[1]), scale(A.z, B.x[2])),
+  y: add(scale(A.x, B.y[0]), scale(A.y, B.y[1]), scale(A.z, B.y[2])),
+  z: add(scale(A.x, B.z[0]), scale(A.y, B.z[1]), scale(A.z, B.z[2])),
+});
+
+const coords = (ctx, pointId, unit) => {
+  const c = list(ctx.line(pointId)?.Coordinates).map((n) => Number(v(n)) * unit.toMm);
+  return [c[0] ?? 0, c[1] ?? 0, c[2] ?? 0];
+};
+const direction = (ctx, dirId, fallback) => {
+  if (dirId == null) return fallback;
+  const r = list(ctx.line(dirId)?.DirectionRatios).map((n) => Number(v(n)));
+  return norm([r[0] ?? 0, r[1] ?? 0, r[2] ?? 0]);
+};
+
+/** IfcAxis2Placement3D eller 2D -> matrise. */
+function axisPlacement(ctx, id, unit) {
+  const p = ctx.line(id);
+  if (!p) return IDENTITY;
+  const o = coords(ctx, ref(p.Location), unit);
+  const z = direction(ctx, ref(p.Axis), [0, 0, 1]);
+  const refDir = direction(ctx, ref(p.RefDirection), [1, 0, 0]);
+  const x = norm(sub(refDir, scale(z, dot(refDir, z))));
+  return { o, x, y: cross(z, x), z };
+}
+
+/** IfcLocalPlacement-kjede -> matrise i prosjektkoordinater. */
+function placementMatrix(ctx, id, unit, depth = 0) {
+  const p = ctx.line(id);
+  if (!p || depth > 50) return IDENTITY;
+  const parent = ref(p.PlacementRelTo) != null ? placementMatrix(ctx, ref(p.PlacementRelTo), unit, depth + 1) : IDENTITY;
+  return compose(parent, axisPlacement(ctx, ref(p.RelativePlacement), unit));
+}
+
+/** Hvor ligger senteret av veggkroppen på tvers (lokal y), ut fra profilet i 'Body'? */
+function bodyCenterY(ctx, wall, unit) {
+  for (const rep of representations(ctx, wall)) {
+    if (v(rep.RepresentationIdentifier) !== 'Body') continue;
+    for (const it of list(rep.Items)) {
+      const solidId = findSolid(ctx, ref(it));
+      if (solidId == null) continue;
+      const solid = ctx.line(solidId);
+      const Ms = ref(solid.Position) != null ? axisPlacement(ctx, ref(solid.Position), unit) : IDENTITY;
+      const profId = ref(solid.SweptArea);
+      const kind = ctx.typeName(profId);
+      const prof = ctx.line(profId);
+      let pts = [];
+      if (kind === 'IFCRECTANGLEPROFILEDEF') {
+        const P = ref(prof.Position) != null ? axisPlacement(ctx, ref(prof.Position), unit) : IDENTITY;
+        const hx = (Number(v(prof.XDim)) * unit.toMm) / 2;
+        const hy = (Number(v(prof.YDim)) * unit.toMm) / 2;
+        pts = [[-hx, -hy], [hx, -hy], [hx, hy], [-hx, hy]].map((q) => apply(P, [q[0], q[1], 0]));
+      } else if (kind === 'IFCARBITRARYCLOSEDPROFILEDEF') {
+        const curveId = ref(prof.OuterCurve);
+        if (ctx.typeName(curveId) === 'IFCPOLYLINE') {
+          pts = list(ctx.line(curveId).Points).map((q) => coords(ctx, ref(q), unit));
+        }
+      }
+      if (!pts.length) continue;
+      const ys = pts.map((q) => apply(Ms, q)[1]);
+      return (Math.min(...ys) + Math.max(...ys)) / 2;
+    }
+  }
+  return null;
+}
+
+/**
+ * Veggens senterlinje i prosjektkoordinater (mm):
+ * { p0, p1, z, curved, approx, centerFromBody }
+ * curved = buet vegg (grupperes ikke automatisk).
+ */
+function wallGeometry(ctx, wallId, unit, length) {
+  const wall = ctx.line(wallId);
+  if (ref(wall.ObjectPlacement) == null) return null;
+  const M = placementMatrix(ctx, ref(wall.ObjectPlacement), unit);
+
+  let pts = null;
+  let curved = false;
+  for (const rep of representations(ctx, wall)) {
+    if (v(rep.RepresentationIdentifier) !== 'Axis') continue;
+    for (const it of list(rep.Items)) {
+      const itemId = ref(it);
+      const t = ctx.typeName(itemId);
+      if (t === 'IFCPOLYLINE') {
+        pts = list(ctx.line(itemId).Points).map((q) => coords(ctx, ref(q), unit));
+      } else if (t === 'IFCTRIMMEDCURVE' || t === 'IFCCOMPOSITECURVE') {
+        curved = true;
+      }
+    }
+  }
+  if (curved && !pts) return { curved: true };
+
+  let approx = false;
+  if (!pts || pts.length < 2) {
+    // Ingen akse: anta at veggen går langs lokal x fra origo (vanlig i Revit og Archicad).
+    if (!length) return null;
+    pts = [[0, 0, 0], [length.mm, 0, 0]];
+    approx = true;
+  }
+  if (pts.length > 2) curved = true; // knekt akse: ikke rett vegg
+
+  const a = pts[0];
+  const b = pts[pts.length - 1];
+  const centerY = bodyCenterY(ctx, wall, unit);
+  const dy = centerY == null ? 0 : centerY - (a[1] + b[1]) / 2;
+  const w0 = apply(M, [a[0], a[1] + dy, 0]);
+  const w1 = apply(M, [b[0], b[1] + dy, 0]);
+  return {
+    p0: [w0[0], w0[1]],
+    p1: [w1[0], w1[1]],
+    z: w0[2],
+    vertical: Math.abs(M.z[2]) > 0.99,
+    curved,
+    approx,
+    centerFromBody: centerY != null,
+  };
 }
 
 // ---------- materialsjikt ----------
@@ -347,11 +494,25 @@ function readLayers(ctx, idx, unit, elementId) {
   if (ctx.typeName(setId) !== 'IFCMATERIALLAYERSET') return null;
 
   const set = ctx.line(setId);
-  const layers = list(set.MaterialLayers).map((r) => {
-    const layer = ctx.line(ref(r));
-    const mat = ctx.line(ref(layer.Material));
+  const layers = list(set.MaterialLayers).map((r, i) => {
+    const layerId = ref(r);
+    const layer = ctx.line(layerId);
+    const matId = ref(layer.Material);
+    const mat = ctx.line(matId);
     const raw = Number(v(layer.LayerThickness));
-    return { name: mat ? v(mat.Name) : null, mm: raw * unit.toMm, raw };
+    return {
+      index: i + 1,
+      name: mat ? v(mat.Name) ?? null : null,
+      materialId: matId,
+      layerId,
+      thickness: lengthField(raw, unit, {
+        entity: 'IfcMaterialLayer',
+        expressId: layerId,
+        globalId: null,
+        path: `IfcMaterialLayerSet #${setId} → sjikt ${i + 1}.LayerThickness`,
+      }),
+      raw,
+    };
   });
   const totalRaw = layers.reduce((s, l) => s + l.raw, 0);
   return {
@@ -382,6 +543,7 @@ function typeName(ctx, idx, id) {
 function readWall(ctx, idx, unit, id) {
   const line = ctx.line(id);
   const layers = readLayers(ctx, idx, unit, id);
+  const length = qtoLength(ctx, idx, unit, id, 'Length') ?? axisLength(ctx, id, unit);
 
   const isExtHit = findProp(ctx, idx, id, 'Pset_WallCommon', 'IsExternal');
   const isExternal = isExtHit
@@ -399,13 +561,12 @@ function readWall(ctx, idx, unit, id) {
     typeName: typeName(ctx, idx, id),
     storey: storeyName(ctx, idx, id),
     isExternal,
-    length:
-      lengthFromProp(ctx, idx, unit, id, 'Qto_WallBaseQuantities', 'Length') ?? axisLength(ctx, id, unit),
-    height:
-      lengthFromProp(ctx, idx, unit, id, 'Qto_WallBaseQuantities', 'Height') ?? extrusionHeight(ctx, id, unit),
-    thickness:
-      lengthFromProp(ctx, idx, unit, id, 'Qto_WallBaseQuantities', 'Width') ?? layers?.total ?? null,
+    typeId: idx.types.get(id) ?? null,
+    length,
+    height: qtoLength(ctx, idx, unit, id, 'Height') ?? extrusionHeight(ctx, id, unit),
+    thickness: qtoLength(ctx, idx, unit, id, 'Width') ?? layers?.total ?? null,
     layers,
+    geom: wallGeometry(ctx, id, unit, length),
   };
 }
 

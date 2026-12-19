@@ -75,3 +75,9 @@ Hvis en verdi mangler i IFC-en: skriv **«Mangler i modellen»**. Ikke gjett.
 - **Eget repo** for DYBDAL (ikke inni rehab-app).
 - **c/c = 600** som standard når c/c mangler i modellen. Kan endres, og vises merket «antatt».
 - Testfila `tests/fixtures/test-cm.ifc` er **laget for hånd** for testing. Den er ikke en ekte Revit-eksport.
+- Appen skal tåle IFC fra **både Revit og Archicad**, og både IFC2x3 og IFC4.
+  - Revit (ARK): hvert sjikt kan være egen IfcWall → grupperes etter plassering.
+  - Archicad: én IfcWall med sjiktene i IfcMaterialLayerSet → stendersjiktet finnes blant sjiktene.
+  - IFC2x3 bruker mengdesettet `BaseQuantities`, IFC4 bruker `Qto_WallBaseQuantities`.
+- Dimensjon (48×198) leses bare fra navn (sjikt, type, vegg). Står den ikke der: «Mangler i modellen».
+- Testfilene `revit-sjikt-cm.ifc` og `archicad-2x3-mm.ifc` er laget av `tests/fixtures/generator/make-fixtures.py`. De er ikke ekte eksporter.
