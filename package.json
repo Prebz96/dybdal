@@ -1,0 +1,20 @@
+{
+  "name": "dybdal",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "predev": "node scripts/copy-wasm.js",
+    "dev": "vite --host",
+    "prebuild": "node scripts/copy-wasm.js",
+    "build": "vite build",
+    "preview": "vite preview --host",
+    "test": "node --test tests/*.test.js"
+  },
+  "dependencies": {
+    "web-ifc": "^0.0.81"
+  },
+  "devDependencies": {
+    "vite": "^8.4.4"
+  }
+}
